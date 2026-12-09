@@ -3842,6 +3842,173 @@ end:
 #endif
 #endif
 
+#if !defined(OPENSSL_NO_OCSP) && !defined(OPENSSL_NO_CT)
+static X509 *sct_cert_issuer = NULL;
+static int sct_ocsp_bad_ext = 0;
+
+/*
+ * An OCSP response for |server_cert| whose single response carries an SCT
+ * list extension that does not decode.
+ */
+static OCSP_RESPONSE *create_ocsp_resp_bad_scts(X509 *server_cert, X509 *issuer)
+{
+    static const unsigned char not_an_sct_list[] = { 0x00, 0x05, 0x01 };
+    ASN1_TIME *thisupd = X509_gmtime_adj(NULL, 0);
+    ASN1_TIME *nextupd = X509_time_adj_ex(NULL, 1, 0, NULL);
+    EVP_MD *md = EVP_MD_fetch(libctx, "SHA-256", NULL);
+    OCSP_BASICRESP *bs = OCSP_BASICRESP_new();
+    OCSP_CERTID *cert_id = NULL;
+    OCSP_SINGLERESP *single;
+    ASN1_OCTET_STRING *value = ASN1_OCTET_STRING_new();
+    X509_EXTENSION *ext = NULL;
+    char *key_file = test_mk_file_path(certsdir, "embeddedSCTs1_issuer-key.pem");
+    char *cert_file = test_mk_file_path(certsdir, "embeddedSCTs1_issuer.pem");
+    EVP_PKEY *signer_key = NULL;
+    X509 *signer_cert = NULL;
+    OCSP_RESPONSE *resp = NULL;
+
+    if (!TEST_ptr(thisupd) || !TEST_ptr(nextupd) || !TEST_ptr(md)
+        || !TEST_ptr(bs) || !TEST_ptr(value) || !TEST_ptr(key_file)
+        || !TEST_ptr(cert_file)
+        || !TEST_ptr(cert_id = OCSP_cert_to_id(md, server_cert, issuer))
+        || !TEST_ptr(single = OCSP_basic_add1_status(bs, cert_id,
+                         V_OCSP_CERTSTATUS_GOOD, 0, NULL, thisupd, nextupd))
+        || !TEST_true(ASN1_OCTET_STRING_set(value, not_an_sct_list,
+            sizeof(not_an_sct_list)))
+        || !TEST_ptr(ext = X509_EXTENSION_create_by_NID(NULL,
+                         NID_ct_cert_scts, 0, value))
+        || !TEST_true(OCSP_SINGLERESP_add_ext(single, ext, -1))
+        || !TEST_ptr(signer_key = load_pkey_pem(key_file, libctx))
+        || !TEST_ptr(signer_cert = load_cert_pem(cert_file, libctx))
+        || !TEST_true(OCSP_basic_sign(bs, signer_cert, signer_key,
+            EVP_sha256(), NULL, OCSP_NOCERTS)))
+        goto end;
+    resp = OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, bs);
+
+end:
+    X509_free(signer_cert);
+    EVP_PKEY_free(signer_key);
+    OPENSSL_free(cert_file);
+    OPENSSL_free(key_file);
+    X509_EXTENSION_free(ext);
+    ASN1_OCTET_STRING_free(value);
+    OCSP_CERTID_free(cert_id);
+    OCSP_BASICRESP_free(bs);
+    EVP_MD_free(md);
+    ASN1_TIME_free(nextupd);
+    ASN1_TIME_free(thisupd);
+    return resp;
+}
+
+/*
+ * Staples an OCSP response for the server certificate without SCTs: an
+ * ordinary one, or, with sct_ocsp_bad_ext, one whose SCT extension does not
+ * decode.
+ */
+static int ocsp_server_cb_no_scts(SSL *s, void *arg)
+{
+    OCSP_RESPONSE *resp;
+    unsigned char *der = NULL;
+    int len;
+
+    if (sct_ocsp_bad_ext)
+        resp = create_ocsp_resp_bad_scts(SSL_get_certificate(s),
+            sct_cert_issuer);
+    else
+        resp = create_ocsp_resp(SSL_get_certificate(s), sct_cert_issuer,
+            V_OCSP_CERTSTATUS_GOOD, "embeddedSCTs1_issuer-key.pem",
+            "embeddedSCTs1_issuer.pem");
+    if (!TEST_ptr(resp))
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    len = i2d_OCSP_RESPONSE(resp, &der);
+    OCSP_RESPONSE_free(resp);
+    if (!TEST_int_gt(len, 0)
+        || !TEST_true(SSL_set_tlsext_status_ocsp_resp(s, der, len))) {
+        OPENSSL_free(der);
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    ocsp_server_called = 1;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/*
+ * A stapled OCSP response without the SCT extension, the usual kind, or with
+ * one that does not decode, must not make SSL_get0_peer_scts() fail and
+ * discard the SCTs embedded in the certificate.
+ * Test 0: TLS 1.2, no SCT extension
+ * Test 1: TLS 1.3, no SCT extension
+ * Test 2: TLS 1.2, undecodable SCT extension
+ * Test 3: TLS 1.3, undecodable SCT extension
+ */
+static int test_peer_scts_with_stapled_ocsp(int idx)
+{
+    SSL_CTX *cctx = NULL, *sctx = NULL;
+    SSL *clientssl = NULL, *serverssl = NULL;
+    const STACK_OF(SCT) *scts;
+    char *certfile = NULL, *keyfile = NULL, *issuerfile = NULL;
+    int version = idx % 2 == 0 ? TLS1_2_VERSION : TLS1_3_VERSION;
+    int testresult = 0;
+
+#ifdef OPENSSL_NO_TLS1_2
+    if (version == TLS1_2_VERSION)
+        return TEST_skip("TLS 1.2 is disabled");
+#endif
+#ifdef OSSL_NO_USABLE_TLS1_3
+    if (version == TLS1_3_VERSION)
+        return TEST_skip("TLS 1.3 is disabled");
+#endif
+
+    certfile = test_mk_file_path(certsdir, "embeddedSCTs1.pem");
+    keyfile = test_mk_file_path(certsdir, "embeddedSCTs1-key.pem");
+    issuerfile = test_mk_file_path(certsdir, "embeddedSCTs1_issuer.pem");
+    if (!TEST_ptr(certfile) || !TEST_ptr(keyfile) || !TEST_ptr(issuerfile)
+        || !TEST_ptr(sct_cert_issuer = load_cert_pem(issuerfile, libctx))
+        || !TEST_true(create_ssl_ctx_pair(libctx, TLS_server_method(),
+            TLS_client_method(), version, version, &sctx, &cctx, certfile,
+            keyfile)))
+        goto end;
+    SSL_CTX_set_tlsext_status_cb(sctx, ocsp_server_cb_no_scts);
+    sct_ocsp_bad_ext = idx >= 2;
+
+    /* Enabling CT also requests a stapled OCSP response. */
+    if (!TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
+            NULL, NULL))
+        || !TEST_true(SSL_enable_ct(clientssl, SSL_CT_VALIDATION_PERMISSIVE))
+        || !TEST_int_eq(SSL_get_tlsext_status_type(clientssl),
+            TLSEXT_STATUSTYPE_ocsp))
+        goto end;
+
+    ocsp_server_called = 0;
+    if (!TEST_true(create_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE))
+        || !TEST_true(ocsp_server_called))
+        goto end;
+
+    /* An ignored SCT extension leaves nothing on the error queue. */
+    ERR_clear_error();
+    if (!TEST_ptr(scts = SSL_get0_peer_scts(clientssl))
+        || !TEST_ulong_eq(ERR_peek_error(), 0)
+        || !TEST_int_eq(sk_SCT_num(scts), 1)
+        || !TEST_int_eq(SCT_get_source(sk_SCT_value(scts, 0)),
+            SCT_SOURCE_X509V3_EXTENSION))
+        goto end;
+
+    testresult = 1;
+end:
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    X509_free(sct_cert_issuer);
+    sct_cert_issuer = NULL;
+    sct_ocsp_bad_ext = 0;
+    OPENSSL_free(certfile);
+    OPENSSL_free(keyfile);
+    OPENSSL_free(issuerfile);
+    return testresult;
+}
+#endif /* !defined(OPENSSL_NO_OCSP) && !defined(OPENSSL_NO_CT) */
+
 #if !defined(OSSL_NO_USABLE_TLS1_3) || !defined(OPENSSL_NO_TLS1_2) \
     || !defined(OSSL_NO_USABLE_DTLS1_3)
 static int new_called, get_called;
@@ -7883,14 +8050,15 @@ end:
  * Test 15 = Test MLKEM1024
  * Test 16 = Test MLKEM512X25519
  * Test 17 = Test X25519MLKEM768
- * Test 18 = Test SecP256r1MLKEM512
- * Test 19 = Test SecP256r1MLKEM768
- * Test 20 = Test SecP384r1MLKEM1024
- * Test 21 = Test curveSM2 with TLSv1.3 client and server
- * Test 22 = Test curveSM2MLKEM768 with TLSv1.3 client and server
- * Test 23 = Test all ML-KEM with TLSv1.2 client and server
- * Test 24 = Test all FFDHE with TLSv1.2 client and server
- * Test 25 = Test all ECDHE with TLSv1.2 client and server
+ * Test 18 = Test MLKEM1024X448
+ * Test 19 = Test SecP256r1MLKEM512
+ * Test 20 = Test SecP256r1MLKEM768
+ * Test 21 = Test SecP384r1MLKEM1024
+ * Test 22 = Test curveSM2 with TLSv1.3 client and server
+ * Test 23 = Test curveSM2MLKEM768 with TLSv1.3 client and server
+ * Test 24 = Test all ML-KEM with TLSv1.2 client and server
+ * Test 25 = Test all FFDHE with TLSv1.2 client and server
+ * Test 26 = Test all ECDHE with TLSv1.2 client and server
  */
 #ifndef OPENSSL_NO_EC
 static int ecdhe_kexch_groups[] = { NID_X9_62_prime256v1, NID_secp384r1,
@@ -7921,7 +8089,7 @@ static int test_key_exchange(int idx)
     switch (idx) {
 #ifndef OPENSSL_NO_EC
 #ifndef OPENSSL_NO_TLS1_2
-    case 25:
+    case 26:
         max_version = TLS1_2_VERSION;
 #endif /* OPENSSL_NO_TLS1_2 */
         /* Fall through */
@@ -7959,7 +8127,7 @@ static int test_key_exchange(int idx)
 #endif /* OPENSSL_NO_EC */
 #ifndef OPENSSL_NO_DH
 #ifndef OPENSSL_NO_TLS1_2
-    case 24:
+    case 25:
         max_version = TLS1_2_VERSION;
 #endif /* OPENSSL_NO_TLS1_2 */
         /* Fall through */
@@ -7991,7 +8159,7 @@ static int test_key_exchange(int idx)
 #endif /* OPENSSL_NO_DH */
 #ifndef OPENSSL_NO_ML_KEM
 #if !defined(OPENSSL_NO_TLS1_2)
-    case 23:
+    case 24:
         max_version = TLS1_2_VERSION;
         kexch_groups = NULL;
 #if !defined(OPENSSL_NO_EC)
@@ -8041,18 +8209,23 @@ static int test_key_exchange(int idx)
         kexch_name0 = "X25519MLKEM768";
         kexch_names = kexch_name0;
         break;
-#endif /* OPENSSL_NO_ECX */
     case 18:
+        kexch_groups = NULL;
+        kexch_name0 = "MLKEM1024X448";
+        kexch_names = kexch_name0;
+        break;
+#endif /* OPENSSL_NO_ECX */
+    case 19:
         kexch_groups = NULL;
         kexch_name0 = "SecP256r1MLKEM512";
         kexch_names = kexch_name0;
         break;
-    case 19:
+    case 20:
         kexch_groups = NULL;
         kexch_name0 = "SecP256r1MLKEM768";
         kexch_names = kexch_name0;
         break;
-    case 20:
+    case 21:
         kexch_groups = NULL;
         kexch_name0 = "SecP384r1MLKEM1024";
         kexch_names = kexch_name0;
@@ -8062,7 +8235,7 @@ static int test_key_exchange(int idx)
 
 #ifndef OPENSSL_NO_EC
 #ifndef OPENSSL_NO_SM2
-    case 21:
+    case 22:
         if (is_fips)
             return TEST_skip("curveSM2 is not supported by the fips provider.");
         kexch_groups = NULL;
@@ -8070,7 +8243,7 @@ static int test_key_exchange(int idx)
         kexch_names = kexch_name0;
         break;
 #ifndef OPENSSL_NO_ML_KEM
-    case 22:
+    case 23:
         if (is_fips)
             return TEST_skip("curveSM2MLKEM768 is not supported by the fips provider.");
         kexch_groups = NULL;
@@ -8087,12 +8260,12 @@ static int test_key_exchange(int idx)
     }
 
     if (is_fips && fips_provider_version_lt(libctx, 3, 5, 0)
-        && ((idx >= 12 && idx <= 20) || idx == 23))
+        && ((idx >= 12 && idx <= 21) || idx == 24))
         return TEST_skip("ML-KEM not supported in this version of fips provider");
 
     if (is_fips && fips_provider_version_lt(libctx, 4, 2, 0)
-        && (idx == 16 || idx == 18))
-        return TEST_skip("ML-KEM-512 hybrids not supported in this version of fips provider");
+        && (idx == 16 || idx == 18 || idx == 19))
+        return TEST_skip("%s not supported in this version of fips provider", kexch_name0);
 
     if (!TEST_true(create_ssl_ctx_pair(libctx, TLS_server_method(),
             TLS_client_method(), TLS1_VERSION,
@@ -20101,10 +20274,15 @@ static int test_ssl_trace(void)
     BIO *bio = NULL;
     char *reffile = NULL;
     char *grouplist = "MLKEM512:MLKEM768:MLKEM1024:X25519MLKEM768:SecP256r1MLKEM768"
-                      ":SecP384r1MLKEM1024:secp521r1:secp384r1:secp256r1";
+                      ":MLKEM1024X448:SecP384r1MLKEM1024:secp521r1:secp384r1:secp256r1";
 
     if (!fips_provider_version_ge(libctx, 3, 5, 0))
         return TEST_skip("FIPS provider does not support MLKEM algorithms");
+
+    /* FIPS providers prior to 4.2 have no MLKEM1024X448 TLS group. */
+    if (is_fips && fips_provider_version_lt(libctx, 4, 2, 0))
+        grouplist = "MLKEM512:MLKEM768:MLKEM1024:X25519MLKEM768:SecP256r1MLKEM768"
+                    ":SecP384r1MLKEM1024:secp521r1:secp384r1:secp256r1";
 
     if (!TEST_true(create_ssl_ctx_pair(libctx, TLS_server_method(),
             TLS_client_method(),
@@ -20805,6 +20983,9 @@ int setup_tests(void)
     ADD_TEST(test_tlsext_status_type_multi);
 #endif
 #endif
+#if !defined(OPENSSL_NO_OCSP) && !defined(OPENSSL_NO_CT)
+    ADD_ALL_TESTS(test_peer_scts_with_stapled_ocsp, 4);
+#endif
     ADD_TEST(test_session_with_only_int_cache);
     ADD_TEST(test_session_with_only_ext_cache);
     ADD_TEST(test_session_with_both_cache);
@@ -20907,14 +21088,14 @@ int setup_tests(void)
 #if !defined(OSSL_NO_USABLE_TLS1_3)
 #ifndef OPENSSL_NO_TLS1_2
     /* Test with both TLSv1.3 and 1.2 versions */
-    ADD_ALL_TESTS(test_key_exchange, 26);
+    ADD_ALL_TESTS(test_key_exchange, 27);
 #if !defined(OPENSSL_NO_EC) && !defined(OPENSSL_NO_DH)
     ADD_ALL_TESTS(test_negotiated_group,
         4 * (OSSL_NELEM(ecdhe_kexch_groups) + OSSL_NELEM(ffdhe_kexch_groups)));
 #endif
 #else
     /* Test with only TLSv1.3 versions */
-    ADD_ALL_TESTS(test_key_exchange, 23);
+    ADD_ALL_TESTS(test_key_exchange, 24);
 #endif
 #ifndef OPENSSL_NO_EC
     ADD_ALL_TESTS(test_suiteb_tls13_groups, 24);
