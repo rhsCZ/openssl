@@ -3001,9 +3001,68 @@ end:
 
 #if !defined(OPENSSL_NO_TLS1_2) || !defined(OSSL_NO_USABLE_TLS1_3) \
     || !defined(OPENSSL_NO_DTLS)
+static CRYPTO_free_fn rbuf_watch_free_save;
+static const unsigned char *rbuf_watch_buf;
+static size_t rbuf_watch_len;
+static int rbuf_watch_seen;
+static int rbuf_watch_dirty;
+
+/*
+ * Free hook used by free_and_check_rbuf_cleansed(): when the watched read
+ * buffer is released, record whether any byte of it was left uncleansed.
+ */
+static void rbuf_watch_free(void *ptr, const char *file, int line)
+{
+    size_t i;
+
+    if (ptr != NULL && ptr == rbuf_watch_buf) {
+        rbuf_watch_seen = 1;
+        for (i = 0; i < rbuf_watch_len; i++) {
+            if (rbuf_watch_buf[i] != 0) {
+                rbuf_watch_dirty = 1;
+                break;
+            }
+        }
+    }
+    rbuf_watch_free_save(ptr, file, line);
+}
+
+/*
+ * Free |s| and check that the read buffer of its record layer is cleansed
+ * before it is released. |s| is freed in all cases.
+ */
+static int free_and_check_rbuf_cleansed(SSL *s)
+{
+    SSL_CONNECTION *sc = SSL_CONNECTION_FROM_SSL_ONLY(s);
+    TLS_BUFFER *rbuf;
+
+    if (!TEST_ptr(sc) || !TEST_ptr(sc->rlayer.rrl)
+        || !TEST_ptr(sc->rlayer.rrl->rbuf.buf)) {
+        SSL_free(s);
+        return 0;
+    }
+    rbuf = &sc->rlayer.rrl->rbuf;
+    rbuf_watch_buf = rbuf->buf;
+    rbuf_watch_len = rbuf->len;
+    rbuf_watch_seen = 0;
+    rbuf_watch_dirty = 0;
+
+    CRYPTO_get_mem_functions(NULL, NULL, &rbuf_watch_free_save);
+    if (!TEST_true(CRYPTO_set_mem_functions(NULL, NULL, rbuf_watch_free))) {
+        SSL_free(s);
+        return 0;
+    }
+    SSL_free(s);
+    CRYPTO_set_mem_functions(NULL, NULL, rbuf_watch_free_save);
+    rbuf_watch_buf = NULL;
+
+    return TEST_true(rbuf_watch_seen) && TEST_false(rbuf_watch_dirty);
+}
+
 static int execute_cleanse_plaintext(const SSL_METHOD *smeth,
     const SSL_METHOD *cmeth,
-    int min_version, int max_version)
+    int min_version, int max_version,
+    int free_unread)
 {
     size_t i;
     SSL_CTX *cctx = NULL, *sctx = NULL;
@@ -3085,6 +3144,16 @@ static int execute_cleanse_plaintext(const SSL_METHOD *smeth,
     if (!TEST_mem_eq(cbuf, sizeof(cbuf), zbuf, sizeof(cbuf)))
         goto end;
 
+    if (free_unread) {
+        /*
+         * Free the connection with the plaintext still unread: the record
+         * layer must cleanse its read buffer when it is released.
+         */
+        testresult = free_and_check_rbuf_cleansed(serverssl);
+        serverssl = NULL;
+        goto end;
+    }
+
     memset(sbuf, 0, sizeof(sbuf));
     if (!TEST_int_eq(SSL_read(serverssl, &sbuf, sizeof(sbuf)), sizeof(sbuf)))
         goto end;
@@ -3111,13 +3180,20 @@ end:
         * || !defined(OPENSSL_NO_DTLS)                                   \
         */
 
-static int test_cleanse_plaintext(void)
+/*
+ * Test SSL_OP_CLEANSE_PLAINTEXT
+ * Test 0: the plaintext is cleansed once it has been read
+ * Test 1: the plaintext is cleansed when the connection is freed with the
+ *         data still unread
+ */
+static int test_cleanse_plaintext(int idx)
 {
 #if !defined(OPENSSL_NO_TLS1_2)
     if (!TEST_true(execute_cleanse_plaintext(TLS_server_method(),
             TLS_client_method(),
             TLS1_2_VERSION,
-            TLS1_2_VERSION)))
+            TLS1_2_VERSION,
+            idx)))
         return 0;
 
 #endif
@@ -3126,7 +3202,8 @@ static int test_cleanse_plaintext(void)
     if (!TEST_true(execute_cleanse_plaintext(TLS_server_method(),
             TLS_client_method(),
             TLS1_3_VERSION,
-            TLS1_3_VERSION)))
+            TLS1_3_VERSION,
+            idx)))
         return 0;
 #endif
 
@@ -3134,7 +3211,8 @@ static int test_cleanse_plaintext(void)
     if (!TEST_true(execute_cleanse_plaintext(DTLS_server_method(),
             DTLS_client_method(),
             DTLS1_2_VERSION,
-            DTLS1_2_VERSION)))
+            DTLS1_2_VERSION,
+            idx)))
         return 0;
 #endif
 
@@ -3142,7 +3220,8 @@ static int test_cleanse_plaintext(void)
     if (!TEST_true(execute_cleanse_plaintext(DTLS_server_method(),
             DTLS_client_method(),
             DTLS1_3_VERSION,
-            DTLS1_3_VERSION)))
+            DTLS1_3_VERSION,
+            idx)))
         return 0;
 #endif
     return 1;
@@ -11717,6 +11796,91 @@ end:
     SSL_CTX_free(cctx);
     return testresult;
 }
+
+/*
+ * A post-handshake authentication request fails while an application data
+ * write is pending retry, and succeeds once that write is completed.
+ */
+static int test_pha_local_in_write(void)
+{
+    SSL_CTX *cctx = NULL, *sctx = NULL;
+    SSL *clientssl = NULL, *serverssl = NULL;
+    static const char mess[] = "A test message";
+    int messlen = (int)strlen(mess);
+    BIO *bretry = BIO_new(bio_s_always_retry());
+    BIO *tmp = NULL;
+    char buf[20];
+    int testresult = 0;
+
+    if (!TEST_ptr(bretry)
+        || !TEST_true(create_ssl_ctx_pair(libctx, TLS_server_method(),
+            TLS_client_method(), TLS1_3_VERSION, TLS1_3_VERSION,
+            &sctx, &cctx, cert, privkey)))
+        goto end;
+
+    SSL_CTX_set_post_handshake_auth(cctx, 1);
+
+    if (!TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
+            NULL, NULL))
+        || !TEST_true(create_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE)))
+        goto end;
+
+    /* Swap the server's write BIO to force a retry */
+    tmp = SSL_get_wbio(serverssl);
+    if (!TEST_ptr(tmp) || !TEST_true(BIO_up_ref(tmp))) {
+        tmp = NULL;
+        goto end;
+    }
+    SSL_set0_wbio(serverssl, bretry);
+    bretry = NULL;
+
+    if (!TEST_int_eq(SSL_write(serverssl, mess, messlen), -1)
+        || !TEST_int_eq(SSL_get_error(serverssl, -1), SSL_ERROR_WANT_WRITE))
+        goto end;
+
+    /* Reinstate the original write BIO */
+    SSL_set0_wbio(serverssl, tmp);
+    tmp = NULL;
+
+    /* The request fails while the write is pending */
+    SSL_set_verify(serverssl, SSL_VERIFY_PEER, NULL);
+    if (!TEST_false(SSL_verify_client_post_handshake(serverssl))
+        || !TEST_int_eq(ERR_GET_REASON(ERR_peek_error()),
+            SSL_R_BAD_WRITE_RETRY))
+        goto end;
+    ERR_clear_error();
+
+    /* Once the write is completed, the request succeeds */
+    if (!TEST_int_eq(SSL_write(serverssl, mess, messlen), messlen)
+        || !TEST_true(SSL_verify_client_post_handshake(serverssl))
+        || !TEST_int_eq(SSL_do_handshake(serverssl), 1))
+        goto end;
+
+    /* The client reads the data, then processes the request */
+    if (!TEST_int_eq(SSL_read(clientssl, buf, sizeof(buf)), messlen)
+        || !TEST_mem_eq(buf, messlen, mess, messlen)
+        || !TEST_int_le(SSL_read(clientssl, buf, sizeof(buf)), 0))
+        goto end;
+
+    /* The server consumes the response, and the connection remains usable */
+    if (!TEST_int_le(SSL_read(serverssl, buf, sizeof(buf)), 0)
+        || !TEST_int_eq(SSL_write(clientssl, mess, messlen), messlen)
+        || !TEST_int_eq(SSL_read(serverssl, buf, sizeof(buf)), messlen)
+        || !TEST_mem_eq(buf, messlen, mess, messlen))
+        goto end;
+
+    testresult = 1;
+
+end:
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    BIO_free(bretry);
+    BIO_free(tmp);
+    return testresult;
+}
 #endif
 
 #if !defined(OPENSSL_NO_SRP) && !defined(OPENSSL_NO_TLS1_2)
@@ -16841,7 +17005,7 @@ end:
 #ifndef OPENSSL_NO_TLS1_2
 
 #define CERT_TYPE_C "\x0" /* TLSEXT_cert_type_x509 */
-#define CERT_TYPE_S "\x2" /* TLSEXT_cert_type_rpk */
+#define CERT_TYPE_S "\x2\x0" /* TLSEXT_cert_type_rpk, TLSEXT_cert_type_x509 */
 
 #ifndef OPENSSL_NO_CT
 #define CB_ARG "callback arg"
@@ -20973,7 +21137,7 @@ int setup_tests(void)
     ADD_TEST(test_large_message_dtls);
 #endif
     ADD_ALL_TESTS(test_large_app_data, 28);
-    ADD_TEST(test_cleanse_plaintext);
+    ADD_ALL_TESTS(test_cleanse_plaintext, 2);
 #if !defined(OSSL_NO_USABLE_DTLS1_3)
     ADD_TEST(test_dtls13_release_buffers_cleanse);
 #endif
@@ -21102,6 +21266,7 @@ int setup_tests(void)
 #endif
     ADD_ALL_TESTS(test_custom_exts, 6);
     ADD_TEST(test_pha_key_update);
+    ADD_TEST(test_pha_local_in_write);
 #else
     ADD_ALL_TESTS(test_custom_exts, 3);
 #endif
