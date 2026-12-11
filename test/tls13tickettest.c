@@ -1845,6 +1845,138 @@ static int test_tls13_ticket_cipher_mismatch_suppress_early_data(void)
 }
 
 /*
+ * When the client suppresses 0-RTT, the application does not know this until
+ * it checks SSL_get_early_data_status().  Until it ends the early data
+ * sequence with an ordinary write or handshake call, SSL_write_early_data()
+ * keeps reporting success, as it would after a server rejected the early data.
+ * Reads do not end the sequence, as they do not with 0-RTT that *is* sent.
+ *
+ * Here 0-RTT is suppressed because the ticket's cipher is no longer offered.
+ * The client's first read processes the server's flight and sends the client's
+ * Finished.  The server replies:
+ *
+ * idx == 0: after reading the client's Finished, with SSL_write_ex().
+ * idx == 1: before that, as 0.5-RTT data, with SSL_write_early_data().  The
+ *           client sent no early data, so this is like the banner of a
+ *           protocol in which the server speaks first.
+ *
+ * Either way, the reads before and after the reply must not end the sequence.
+ */
+static int test_tls13_suppressed_early_data_read_interleave(int idx)
+{
+    const unsigned char m[] = "message";
+    const unsigned char reply[] = "reply";
+    const unsigned char ordinary[] = "ordinary";
+    unsigned char buf[256];
+    SSL_CTX *c = NULL, *s = NULL;
+    struct tls13_channel initial = { .c.ssl = NULL, .s.ssl = NULL };
+    struct tls13_channel resumed = { .c.ssl = NULL, .s.ssl = NULL };
+    SSL_SESSION *sess = NULL;
+    size_t w = 0, r = 0;
+    int test;
+
+    test = TEST_true(create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(),
+               TLS1_3_VERSION, TLS1_3_VERSION, &s, &c, cert, pkey))
+        && TEST_true(set_ctx_callbacks(c, s))
+        && TEST_true(ticket_enable(s))
+        && TEST_true(ticket_enable(c))
+        && TEST_true(SSL_CTX_set_max_early_data(s, SSL3_RT_MAX_PLAIN_LENGTH))
+        && TEST_true(SSL_CTX_set_options(s, SSL_OP_NO_ANTI_REPLAY) != 0)
+        && TEST_true(SSL_CTX_set_ciphersuites(s, "TLS_AES_128_GCM_SHA256"))
+        && TEST_true(SSL_CTX_set_ciphersuites(c, "TLS_AES_128_GCM_SHA256"))
+        && TEST_true(tls_channel_init(c, s, &initial))
+        && TEST_true(create_ssl_connection(initial.s.ssl, initial.c.ssl, 0))
+        && TEST_true(tls_shutdown(&initial))
+        && TEST_ptr(sess = SSL_get1_session(initial.c.ssl))
+        /* Same digest, different cipher: 0-RTT is suppressed. */
+        && TEST_true(SSL_CTX_set_ciphersuites(s, "TLS_AES_128_CCM_SHA256"))
+        && TEST_true(SSL_CTX_set_ciphersuites(c, "TLS_AES_128_CCM_SHA256"))
+        && TEST_true(tls_channel_init(c, s, &resumed))
+        && TEST_true(SSL_set_session(resumed.c.ssl, sess));
+    if (test == 0)
+        goto end;
+    test = 0;
+
+    /*
+     * The ClientHello is sent without early_data.  With 0-RTT suppressed the
+     * client does not stop there to let the application write early data, it
+     * goes on to wait for the ServerHello.
+     */
+    if (!TEST_false(SSL_write_early_data(resumed.c.ssl, m, sizeof(m), &w))
+        || !TEST_int_eq(SSL_get_error(resumed.c.ssl, 0), SSL_ERROR_WANT_READ))
+        goto end;
+
+    /*
+     * No early data to read: the server sends its flight, up to its Finished,
+     * and pauses before reading the client's Finished.
+     */
+    if (!TEST_int_eq(SSL_read_early_data(resumed.s.ssl, buf, sizeof(buf), &r),
+            SSL_READ_EARLY_DATA_FINISH)
+        || !TEST_size_t_eq(r, 0))
+        goto end;
+
+    /*
+     * The client's first read processes the server's flight and sends the
+     * client's Finished.  It returns the 0.5-RTT reply if there is one.
+     */
+    if (idx == 1) {
+        if (!TEST_true(SSL_write_early_data(resumed.s.ssl, reply, sizeof(reply), &w))
+            || !TEST_true(SSL_read_ex(resumed.c.ssl, buf, sizeof(buf), &r))
+            || !TEST_mem_eq(buf, r, reply, sizeof(reply)))
+            goto end;
+    } else {
+        if (!TEST_false(SSL_read_ex(resumed.c.ssl, buf, sizeof(buf), &r))
+            || !TEST_int_eq(SSL_get_error(resumed.c.ssl, 0), SSL_ERROR_WANT_READ))
+            goto end;
+    }
+
+    /* The read did not end the sequence. */
+    if (!TEST_true(SSL_write_early_data(resumed.c.ssl, m, sizeof(m), &w))
+        || !TEST_size_t_eq(w, sizeof(m)))
+        goto end;
+
+    /*
+     * The server reads the client's Finished, completing the handshake, and
+     * replies.  The client's read of the reply also does not end the sequence.
+     */
+    if (idx == 0
+        && (!TEST_int_gt(SSL_accept(resumed.s.ssl), 0)
+            || !TEST_true(SSL_write_ex(resumed.s.ssl, reply, sizeof(reply), &w))
+            || !TEST_true(SSL_read_ex(resumed.c.ssl, buf, sizeof(buf), &r))
+            || !TEST_mem_eq(buf, r, reply, sizeof(reply))
+            || !TEST_true(SSL_write_early_data(resumed.c.ssl, m, sizeof(m), &w))
+            || !TEST_size_t_eq(w, sizeof(m))))
+        goto end;
+
+    /*
+     * An ordinary write ends the sequence, after which SSL_write_early_data()
+     * fails.  None of the early data was sent, only the ordinary write reaches
+     * the server, and nothing follows it.
+     */
+    if (!TEST_true(SSL_write_ex(resumed.c.ssl, ordinary, sizeof(ordinary), &w))
+        || !TEST_false(SSL_write_early_data(resumed.c.ssl, m, sizeof(m), &w))
+        || !TEST_true(SSL_read_ex(resumed.s.ssl, buf, sizeof(buf), &r))
+        || !TEST_mem_eq(buf, r, ordinary, sizeof(ordinary))
+        || !TEST_false(SSL_has_pending(resumed.s.ssl))
+        || !TEST_false(SSL_read_ex(resumed.s.ssl, buf, sizeof(buf), &r))
+        || !TEST_int_eq(SSL_get_error(resumed.s.ssl, 0), SSL_ERROR_WANT_READ)
+        || !TEST_int_eq(SSL_get_early_data_status(resumed.c.ssl),
+            SSL_EARLY_DATA_REJECTED)
+        || !TEST_true(SSL_session_reused(resumed.c.ssl)))
+        goto end;
+
+    test = 1;
+
+end:
+    SSL_SESSION_free(sess);
+    tls_channel_fini(&initial);
+    tls_channel_fini(&resumed);
+    SSL_CTX_free(c);
+    SSL_CTX_free(s);
+    return test;
+}
+
+/*
  * TLS 1.3 0-RTT suppressed when the ticket's ALPN is no longer offered.
  *
  * The ticket recorded ALPN "goodalpn"; the resumption offers only "otheralpn".
@@ -2007,6 +2139,71 @@ static int test_tls13_ticket_cipher_retire_full_handshake(void)
         && TEST_true(tls_early_data_retry(&resumed))
         && TEST_int_eq(SSL_get_early_data_status(resumed.c.ssl),
             SSL_EARLY_DATA_REJECTED)
+        && TEST_false(SSL_session_reused(resumed.c.ssl))
+        && TEST_uint_eq(resumed.c.stats.ch_has_psk, 0)
+        && TEST_uint_eq(resumed.c.stats.ch_has_early_data, 0);
+
+    SSL_SESSION_free(sess);
+    tls_channel_fini(&initial);
+    tls_channel_fini(&resumed);
+    SSL_CTX_free(c);
+    SSL_CTX_free(s);
+    return test;
+}
+
+static int counted_psk_use_calls = 0;
+
+static int counted_psk_use_cb(SSL *ssl, const EVP_MD *md,
+    const unsigned char **id, size_t *idlen, SSL_SESSION **sess)
+{
+    counted_psk_use_calls++;
+    return ext_psk_use_cb(ssl, md, id, idlen, sess);
+}
+
+static int enable_counted_psk(SSL *cssl, SSL *sssl)
+{
+    counted_psk_use_calls = 0;
+    SSL_set_psk_use_session_callback(cssl, counted_psk_use_cb);
+    SSL_set_psk_find_session_callback(sssl, ext_psk_find_cb);
+    return 1;
+}
+
+/*
+ * A client resuming a TLS 1.2 session sends no pre_shared_key extension, so
+ * the psk_use_session callback is not consulted for an external PSK.  Early
+ * data is then suppressed, and with the server now willing to negotiate
+ * TLS 1.3, a full handshake results.
+ */
+static int test_tls13_tls12_session_external_psk_early_data(void)
+{
+    SSL_CTX *c = NULL, *s = NULL;
+    struct tls13_channel initial = { .c.ssl = NULL, .s.ssl = NULL };
+    struct tls13_channel resumed = { .c.ssl = NULL, .s.ssl = NULL };
+    SSL_SESSION *sess = NULL;
+    int test;
+
+    test = TEST_true(create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(),
+               TLS1_2_VERSION, TLS1_3_VERSION, &s, &c, cert, pkey))
+        && TEST_true(set_ctx_callbacks(c, s))
+        && TEST_true(ticket_enable(s))
+        && TEST_true(ticket_enable(c))
+        && TEST_true(SSL_CTX_set_max_early_data(s, SSL3_RT_MAX_PLAIN_LENGTH))
+        && TEST_true(SSL_CTX_set_options(s, SSL_OP_NO_ANTI_REPLAY) != 0)
+        && TEST_true(tls_channel_init(c, s, &initial))
+        && TEST_true(SSL_set_max_proto_version(initial.s.ssl, TLS1_2_VERSION))
+        && TEST_true(create_ssl_connection(initial.s.ssl, initial.c.ssl, 0))
+        && TEST_true(tls_shutdown(&initial))
+        && TEST_ptr(sess = SSL_get1_session(initial.c.ssl))
+        && TEST_int_eq(SSL_SESSION_get_protocol_version(sess), TLS1_2_VERSION)
+        && TEST_true(SSL_SESSION_is_resumable(sess))
+        && TEST_true(tls_channel_init(c, s, &resumed))
+        && TEST_true(SSL_set_session(resumed.c.ssl, sess))
+        && TEST_true(enable_counted_psk(resumed.c.ssl, resumed.s.ssl))
+        && TEST_true(tls_early_data_retry(&resumed))
+        && TEST_int_eq(counted_psk_use_calls, 0)
+        && TEST_int_eq(SSL_get_early_data_status(resumed.c.ssl),
+            SSL_EARLY_DATA_REJECTED)
+        && TEST_int_eq(SSL_version(resumed.c.ssl), TLS1_3_VERSION)
         && TEST_false(SSL_session_reused(resumed.c.ssl))
         && TEST_uint_eq(resumed.c.stats.ch_has_psk, 0)
         && TEST_uint_eq(resumed.c.stats.ch_has_early_data, 0);
@@ -2745,6 +2942,76 @@ static int test_tls13_ticket_sni_session_ctx(void)
 }
 
 /*
+ * A ticket carries its session's id context, set when the session is created,
+ * before the servername callback runs.  A callback that switches to an SSL_CTX
+ * with a different sid_ctx changes the connection's sid_ctx, but not the
+ * session's.  With SSL_VERIFY_PEER set, resuming a ticket with no sid_ctx fails
+ * the handshake, so the server must decide from the session's sid_ctx:
+ *
+ * idx 0, 2: the original context has a sid_ctx and the new one has none.  The
+ *           ticket carries the original sid_ctx and resumes, so it must be
+ *           issued.
+ * idx 1, 3: the original context has no sid_ctx and the new one has one.  The
+ *           ticket would carry an empty sid_ctx, so it must not be issued, and
+ *           the next handshake must fall back to a full handshake.
+ *
+ * idx 0, 1 use TLS 1.3 tickets, idx 2, 3 TLS 1.2 tickets.
+ */
+static int test_tls13_ticket_sni_sid_ctx(int idx)
+{
+    static const unsigned char sid_ctx[] = "sid_ctx";
+    int version = idx < 2 ? TLS1_3_VERSION : TLS1_2_VERSION;
+    int issued = (idx & 1) == 0;
+    SSL_CTX *c = NULL, *s = NULL, *vhost = NULL;
+    struct tls13_channel initial = { .c.ssl = NULL, .s.ssl = NULL };
+    struct tls13_channel resumed = { .c.ssl = NULL, .s.ssl = NULL };
+    SSL_SESSION *sess = NULL;
+    unsigned int sid_ctx_len = 0;
+    int test;
+
+    test = TEST_true(create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(),
+               version, version, &s, &c, cert, pkey))
+        && TEST_true(create_ssl_ctx_pair(NULL, TLS_server_method(), NULL,
+            version, version, &vhost, NULL, cert, pkey))
+        && TEST_true(set_ctx_callbacks(c, s))
+        && TEST_true(ticket_enable(s))
+        && TEST_true(ticket_enable(c))
+        && TEST_true(SSL_CTX_set_session_id_context(issued ? s : vhost,
+            sid_ctx, sizeof(sid_ctx)))
+        && TEST_true(SSL_CTX_set_tlsext_servername_callback(s, sni_switch_cb))
+        && TEST_true(SSL_CTX_set_tlsext_servername_arg(s, vhost));
+    if (test == 0)
+        goto end;
+    SSL_CTX_set_verify(s, SSL_VERIFY_PEER, NULL);
+
+    test = TEST_true(tls_channel_init(c, s, &initial))
+        && TEST_true(SSL_set_tlsext_host_name(initial.c.ssl, "vhost.example"))
+        && TEST_true(create_ssl_connection(initial.s.ssl, initial.c.ssl, 0))
+        && TEST_ptr_eq(SSL_get_SSL_CTX(initial.s.ssl), vhost)
+        /* The session keeps the sid_ctx of the original context. */
+        && TEST_ptr(SSL_SESSION_get0_id_context(SSL_get_session(initial.s.ssl),
+            &sid_ctx_len))
+        && TEST_uint_eq(sid_ctx_len, issued ? sizeof(sid_ctx) : 0)
+        && TEST_true(tls_shutdown(&initial))
+        && TEST_ptr(sess = SSL_get1_session(initial.c.ssl))
+        && TEST_int_eq(SSL_SESSION_has_ticket(sess), issued)
+        && TEST_true(tls_channel_init(c, s, &resumed))
+        && TEST_true(SSL_set_tlsext_host_name(resumed.c.ssl, "vhost.example"))
+        && TEST_true(SSL_set_session(resumed.c.ssl, sess))
+        && TEST_true(create_ssl_connection(resumed.s.ssl, resumed.c.ssl, 0))
+        && TEST_int_eq(SSL_session_reused(resumed.c.ssl), issued);
+
+end:
+    SSL_SESSION_free(sess);
+    tls_channel_fini(&initial);
+    tls_channel_fini(&resumed);
+    SSL_CTX_free(c);
+    SSL_CTX_free(s);
+    SSL_CTX_free(vhost);
+    return test;
+}
+
+/*
  * A client psk_use_session callback that returns a session with no master key
  * must be rejected (SSL_ERROR_SSL), not used to build a binder from an empty
  * secret.
@@ -3224,12 +3491,15 @@ int setup_tests(void)
     ADD_TEST(test_tls13_aged_ticket_external_psk_early_data);
     ADD_TEST(test_tls13_external_psk_sid_ctx_not_shared);
     ADD_TEST(test_tls13_ticket_cipher_mismatch_suppress_early_data);
+    ADD_ALL_TESTS(test_tls13_suppressed_early_data_read_interleave, 2);
     ADD_TEST(test_tls13_ticket_alpn_mismatch_suppress_early_data);
     ADD_TEST(test_tls13_ticket_cipher_retire_external_psk_early_data);
     ADD_TEST(test_tls13_ticket_cipher_retire_full_handshake);
+    ADD_TEST(test_tls13_tls12_session_external_psk_early_data);
     ADD_TEST(test_tls13_external_psk_digest_not_offered);
     ADD_TEST(test_tls13_external_psk_no_master_key);
     ADD_TEST(test_tls13_ticket_sni_session_ctx);
+    ADD_ALL_TESTS(test_tls13_ticket_sni_sid_ctx, 4);
     ADD_ALL_TESTS(test_tls13_ticket_unknown_late_cert, 2);
     ADD_ALL_TESTS(test_tls13_psk_unknown_identity_alert, 4);
     ADD_ALL_TESTS(test_tls13_psk_unknown_identity_callbacks, 3);
