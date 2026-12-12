@@ -533,7 +533,7 @@ jobs:
     steps:
     - *checkout
     - name: config
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: freebsd
         version: "14.4"
@@ -542,21 +542,21 @@ jobs:
           sudo pkg install -y gcc perl5
           ./config --strict-warnings enable-fips enable-ec_nistp_64_gcc_128 enable-md2 enable-rc5 enable-trace
     - name: config dump
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: freebsd
         version: "14.4"
         shutdown_vm: false
         run: ./configdata.pm --dump
     - name: make
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: freebsd
         version: "14.4"
         shutdown_vm: false
         run: make -j4
     - name: make test
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: freebsd
         version: "14.4"
@@ -573,7 +573,7 @@ jobs:
     steps:
     - *checkout
     - name: config
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: openbsd
         architecture: x86-64
@@ -582,7 +582,7 @@ jobs:
         run: |
           ./config --strict-warnings enable-fips enable-ec_nistp_64_gcc_128 enable-md2 enable-rc5 enable-trace
     - name: config dump
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: openbsd
         architecture: x86-64
@@ -591,7 +591,7 @@ jobs:
         run: |
           ./configdata.pm --dump
     - name: make
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: openbsd
         architecture: x86-64
@@ -600,7 +600,7 @@ jobs:
         run: |
           make -j4
     - name: make test
-      uses: cross-platform-actions/action@82668f1fbd89d9c99487604f822cbf6716f124d3 #v1.7.0
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 #v1.8.0
       with:
         operating_system: openbsd
         architecture: x86-64
