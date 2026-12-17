@@ -213,9 +213,13 @@ int tls_parse_ctos_maxfragmentlen(SSL_CONNECTION *s, PACKET *pkt,
      * RFC 6066: The negotiated length applies for the duration of the session
      * including session resumptions.
      *
-     * So we only set the value in case it is unspecified.
+     * So we only set the value in case it is unspecified. A deferred PSK may
+     * still resume, so a ClientHello that defers it does not set the value:
+     * final_maxfragmentlen() would apply it to the record layer, and the
+     * HelloRetryRequest then discards this session.
      */
-    if (s->session->ext.max_fragment_len_mode == TLSEXT_max_fragment_length_UNSPECIFIED)
+    if (!s->ext.psk_deferred
+        && s->session->ext.max_fragment_len_mode == TLSEXT_max_fragment_length_UNSPECIFIED)
         /*
          * Store it in session, so it'll become binding for us
          * and we'll include it in a next Server Hello.
@@ -317,8 +321,8 @@ int tls_parse_ctos_status_request(SSL_CONNECTION *s, PACKET *pkt,
 {
     PACKET responder_id_list, exts;
 
-    /* We ignore this in a resumption handshake */
-    if (s->hit)
+    /* We ignore this in a resumption handshake, or one that may still be */
+    if (s->hit || s->ext.psk_deferred)
         return 1;
 
     /* Not defined if we get one of these in a client Certificate */
@@ -826,17 +830,24 @@ int tls_parse_ctos_key_share(SSL_CONNECTION *s, PACKET *pkt,
     int ret = 0;
 
     s->s3.group_id_candidate = 0;
-    if (s->hit && (s->ext.psk_kex_mode & TLSEXT_KEX_MODE_FLAG_KE_DHE) == 0)
-        return 1;
 
     /*
      * If prior Client Hello in HRR set the peer_temp clear it out to process
-     * the key share in the second client hello
+     * the key share in the second client hello. Do this also when that key
+     * share is not used: a PSK that is accepted only on the second client
+     * hello, with a PSK-only key exchange, must not leave the first key share
+     * behind, or the handshake secret is never generated.
      */
     if (s->s3.peer_tmp != NULL) {
         EVP_PKEY_free(s->s3.peer_tmp);
         s->s3.peer_tmp = NULL;
         s->s3.group_id = 0;
+    }
+
+    if (s->hit && (s->ext.psk_kex_mode & TLSEXT_KEX_MODE_FLAG_KE_DHE) == 0) {
+        /* Nor the group that a HelloRetryRequest selected */
+        s->s3.group_id = 0;
+        return 1;
     }
 
     if (!PACKET_as_length_prefixed_2(pkt, &key_share_list)) {
@@ -1353,6 +1364,36 @@ static SSL_TICKET_STATUS tls_get_stateful_ticket(SSL_CONNECTION *s, PACKET *tick
     return SSL_TICKET_SUCCESS;
 }
 
+/*
+ * No PSK in the ClientHello can be used. Returns 1 to continue with a full
+ * handshake, or 0 after SSLfatal() when there is nothing to fall back to.
+ */
+static int tls_psk_not_found(SSL_CONNECTION *s)
+{
+    if (!ssl_has_any_cert(s)
+        && s->cert->cert_cb == NULL
+        && SSL_CONNECTION_GET_CTX(s)->ext.servername_cb == NULL
+        && s->session_ctx->ext.servername_cb == NULL) {
+        /*
+         * No certificate, and no callback that could supply one later, so
+         * there is nothing to fall back to.  Use decrypt_error here to keep
+         * the alert the same as if the binder failed.  See RFC9846
+         * Appendix F.6.  Note we make no attempt to do this in constant
+         * time compared to verifying the binder.  None of this code is
+         * constant time anyway.
+         */
+        SSLfatal(s, SSL_AD_DECRYPT_ERROR, SSL_R_PSK_IDENTITY_NOT_FOUND);
+        return 0;
+    }
+    /*
+     * Fall back to a full handshake.  If there is no certificate yet, a
+     * callback may still supply one, so tls_post_process_client_hello()
+     * makes the final decision once the callbacks have run.
+     */
+    s->ext.psk_unknown_identity = 1;
+    return 1;
+}
+
 int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
     X509 *x, size_t chainidx)
 {
@@ -1363,6 +1404,9 @@ int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
     unsigned int id, i, ext = 0;
     const EVP_MD *md = NULL;
     SSL *ussl = SSL_CONNECTION_GET_USER_SSL(s);
+    /* Each ticket is used only once, see "Check for replay" below */
+    int anti_replay = s->max_early_data > 0
+        && (s->options & SSL_OP_NO_ANTI_REPLAY) == 0;
 
     /*
      * If we have no PSK kex mode that we recognise then we can't resume so
@@ -1372,6 +1416,19 @@ int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
             & (TLSEXT_KEX_MODE_FLAG_KE | TLSEXT_KEX_MODE_FLAG_KE_DHE))
         == 0)
         return 1;
+
+    /*
+     * A DTLS 1.3 server that has not validated the client's address answers
+     * this ClientHello with a HelloRetryRequest. Do not look the identities
+     * up yet: a stateless server may not be able to, the lookup and its
+     * callbacks would act on an unvalidated peer, and any difference in the
+     * reply would tell that peer which identities exist. The retried
+     * ClientHello, which carries the valid cookie, is checked as usual.
+     */
+    if (tls_hrr_cookie_pending(s)) {
+        s->ext.psk_deferred = 1;
+        return 1;
+    }
 
     if (!PACKET_get_length_prefixed_2(pkt, &identities)) {
         SSLfatal(s, SSL_AD_DECODE_ERROR, SSL_R_BAD_EXTENSION);
@@ -1496,14 +1553,27 @@ int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
              * SSL_OP_NO_TICKET is set - we are caching tickets anyway so there
              * is no point in using full stateless tickets.
              */
-            if ((s->options & SSL_OP_NO_TICKET) != 0
-                || (s->max_early_data > 0
-                    && (s->options & SSL_OP_NO_ANTI_REPLAY) == 0))
+            if (anti_replay
+                && s->hello_retry_request == SSL_HRR_PENDING
+                && s->ext.anti_replay_session != NULL
+                && PACKET_equal(&identity,
+                    s->ext.anti_replay_session->session_id,
+                    s->ext.anti_replay_session->session_id_length)) {
+                /* This connection's first ClientHello used the ticket up */
+                if (!SSL_SESSION_up_ref(s->ext.anti_replay_session)) {
+                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+                    goto err;
+                }
+                sess = s->ext.anti_replay_session;
+                s->ext.ticket_expected = 1;
+                ret = SSL_TICKET_SUCCESS;
+            } else if ((s->options & SSL_OP_NO_TICKET) != 0 || anti_replay) {
                 ret = tls_get_stateful_ticket(s, &identity, &sess);
-            else
+            } else {
                 ret = tls_decrypt_ticket(s, PACKET_data(&identity),
                     PACKET_remaining(&identity), NULL, 0,
                     &sess);
+            }
 
             if (ret == SSL_TICKET_EMPTY) {
                 SSLfatal(s, SSL_AD_DECODE_ERROR, SSL_R_BAD_EXTENSION);
@@ -1517,15 +1587,6 @@ int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
             }
             if (ret == SSL_TICKET_NONE || ret == SSL_TICKET_NO_DECRYPT)
                 continue;
-
-            /* Check for replay */
-            if (s->max_early_data > 0
-                && (s->options & SSL_OP_NO_ANTI_REPLAY) == 0
-                && !SSL_CTX_remove_session(s->session_ctx, sess)) {
-                SSL_SESSION_free(sess);
-                sess = NULL;
-                continue;
-            }
 
             /* Undo ticket age obfuscation modulo 2^32 (RFC 9846, 4.3.11.1). */
             age = ossl_ms2time((uint32_t)(ticket_agel - sess->ext.tick_age_add));
@@ -1613,30 +1674,8 @@ int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
         break;
     }
 
-    if (sess == NULL) {
-        if (!ssl_has_any_cert(s)
-            && s->cert->cert_cb == NULL
-            && SSL_CONNECTION_GET_CTX(s)->ext.servername_cb == NULL
-            && s->session_ctx->ext.servername_cb == NULL) {
-            /*
-             * No certificate, and no callback that could supply one later, so
-             * there is nothing to fall back to.  Use decrypt_error here to keep
-             * the alert the same as if the binder failed.  See RFC9846
-             * Appendix F.6.  Note we make no attempt to do this in constant
-             * time compared to verifying the binder.  None of this code is
-             * constant time anyway.
-             */
-            SSLfatal(s, SSL_AD_DECRYPT_ERROR, SSL_R_PSK_IDENTITY_NOT_FOUND);
-            goto err;
-        }
-        /*
-         * Fall back to a full handshake.  If there is no certificate yet, a
-         * callback may still supply one, so tls_post_process_client_hello()
-         * makes the final decision once the callbacks have run.
-         */
-        s->ext.psk_unknown_identity = 1;
-        return 1;
-    }
+    if (sess == NULL)
+        return tls_psk_not_found(s);
 
     binderoffset = PACKET_data(pkt) - PACKET_msg_start(pkt);
     hashsize = EVP_MD_get_size(md);
@@ -1664,6 +1703,36 @@ int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
         != 1) {
         /* SSLfatal() already called */
         goto err;
+    }
+
+    /*
+     * Check for replay: with anti-replay each ticket is used only once. Use
+     * it up only now that the binder has verified, so that a ClientHello
+     * that cannot resume does not use it up.
+     */
+    if (!ext && anti_replay && sess != s->ext.anti_replay_session) {
+        if (tls_hrr_cookie_required(s) && !s->ext.cookieok) {
+            /*
+             * This ClientHello is answered with a HelloRetryRequest, so it
+             * cannot resume. The one with the valid cookie uses the ticket
+             * up. That also works for a stateless server, which keeps nothing
+             * from this ClientHello.
+             */
+            s->ext.early_data_ok = 0;
+        } else if (!SSL_CTX_remove_session(s->session_ctx, sess)) {
+            /* Used up already, by a replay or by another connection */
+            SSL_SESSION_free(sess);
+            s->ext.early_data_ok = 0;
+            return tls_psk_not_found(s);
+        } else {
+            /* Kept for a HelloRetryRequest for a key_share group */
+            if (!SSL_SESSION_up_ref(sess)) {
+                SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+                goto err;
+            }
+            SSL_SESSION_free(s->ext.anti_replay_session);
+            s->ext.anti_replay_session = sess;
+        }
     }
 
     s->ext.tick_identity = id;
@@ -2250,7 +2319,8 @@ EXT_RETURN tls_construct_stoc_cookie(SSL_CONNECTION *s, WPACKET *pkt,
     int have_gen_cb = (sctx->gen_stateless_cookie_cb != NULL);
 #endif
 
-    if (!tls_hrr_cookie_required(s))
+    /* See final_key_share() for a deferred PSK */
+    if (!tls_hrr_cookie_required(s) && !s->ext.psk_deferred)
         return EXT_RETURN_NOT_SENT;
 
     if (!have_gen_cb) {
