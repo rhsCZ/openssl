@@ -618,6 +618,7 @@ int ossl_ssl_connection_reset(SSL *s)
 
     sc->error = 0;
     sc->hit = 0;
+    sc->ext.psk_deferred = 0;
     sc->shutdown = 0;
     sc->ext.early_data_suppressed = 0;
     sc->ext.psk_unknown_identity = 0;
@@ -2256,6 +2257,15 @@ int ossl_ssl_copy_session_id(SSL *t, const SSL *f)
 
     ssl_cert_free(tsc->cert);
     tsc->cert = fsc->cert;
+
+    /*
+     * The ClientHello extensions collected so far are indexed by the custom
+     * extensions of the previous CERT.  Have them collected again before any
+     * custom extension is parsed.
+     */
+    if (tsc->clienthello != NULL)
+        tsc->clienthello->cert_replaced = 1;
+
     if (!SSL_set_session_id_context(t, fsc->sid_ctx, (int)fsc->sid_ctx_length)) {
         return 0;
     }
@@ -6354,11 +6364,11 @@ SSL_CTX *SSL_set_SSL_CTX(SSL *ssl, SSL_CTX *ctx)
 
     /*
      * The ClientHello extensions collected so far are indexed by the custom
-     * extensions of the previous SSL_CTX.  Have them collected again before
-     * any custom extension is parsed.
+     * extensions of the previous CERT.  Have them collected again before any
+     * custom extension is parsed.
      */
     if (sc->clienthello != NULL)
-        sc->clienthello->ctx_switched = 1;
+        sc->clienthello->cert_replaced = 1;
 
     return ssl->ctx;
 
