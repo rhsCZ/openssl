@@ -2334,12 +2334,13 @@ err:
 
 /*
  * Collect the ClientHello extensions again, after a callback that may have
- * switched the connection to another SSL_CTX.
+ * replaced the connection's CERT, by switching to another SSL_CTX with
+ * SSL_set_SSL_CTX(), or with SSL_copy_session_id().
  *
- * The collected extensions are indexed by the custom extensions of the SSL_CTX
- * in use when they were collected, and the new SSL_CTX may have a different
- * set.  Nothing is done when the SSL_CTX has not been switched since they
- * were last collected, or when neither set has any custom extensions.
+ * The collected extensions are indexed by the custom extensions of the CERT
+ * in use when they were collected, and the new CERT may have a different
+ * set.  Nothing is done when the CERT has not been replaced since they were
+ * last collected, or when neither set has any custom extensions.
  *
  * The built-in extensions keep their positions.  Those already parsed stay
  * marked as parsed, so that they are not parsed a second time.
@@ -2366,9 +2367,9 @@ static int recollect_client_hello_exts(SSL_CONNECTION *s,
     size_t i;
     int ret;
 
-    if (!clienthello->ctx_switched)
+    if (!clienthello->cert_replaced)
         return 1;
-    clienthello->ctx_switched = 0;
+    clienthello->cert_replaced = 0;
     if (clienthello->pre_proc_exts_len == TLSEXT_IDX_num_builtins
         && s->cert->custext.meths_count == 0)
         return 1;
@@ -2435,8 +2436,8 @@ static int early_post_process_client_hello(SSL_CONNECTION *s)
     }
 
     /*
-     * The callback may have switched to an SSL_CTX with a different set of
-     * custom extensions, possibly in an earlier call that returned
+     * The callback may have replaced the CERT with one that has a different
+     * set of custom extensions, possibly in an earlier call that returned
      * SSL_CLIENT_HELLO_RETRY.
      */
     if (!recollect_client_hello_exts(s, clienthello)) {
@@ -2505,6 +2506,11 @@ static int early_post_process_client_hello(SSL_CONNECTION *s)
     }
 
     s->hit = 0;
+    /*
+     * Reset here, not in an extension init callback: those do not run for
+     * TLS 1.3-only extensions before the version is negotiated.
+     */
+    s->ext.psk_deferred = 0;
 
     if (!ssl_cache_cipherlist(s, &clienthello->ciphersuites)
         || !ossl_bytes_to_cipher_list(s, &clienthello->ciphersuites, &ciphers, &scsvs, 1)) {
@@ -2698,11 +2704,20 @@ static int early_post_process_client_hello(SSL_CONNECTION *s)
     /*
      * The callbacks called since the extensions were last collected, such as
      * the PSK callbacks and the ticket key and decrypt callbacks, may also
-     * have switched to another SSL_CTX.  No custom extension has been parsed
-     * yet.
+     * have replaced the CERT.  No custom extension has been parsed yet.
      */
     if (!recollect_client_hello_exts(s, clienthello)) {
         /* SSLfatal() already called */
+        goto err;
+    }
+
+    /*
+     * The parse below indexes the collected extensions by the custom
+     * extensions of the current CERT, so their numbers must agree.
+     */
+    if (!ossl_assert(clienthello->pre_proc_exts_len
+            == TLSEXT_IDX_num_builtins + s->cert->custext.meths_count)) {
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
         goto err;
     }
 
@@ -2713,7 +2728,7 @@ static int early_post_process_client_hello(SSL_CONNECTION *s)
         goto err;
     }
 
-    if (!s->hit && !tls1_set_server_sigalgs(s)) {
+    if (!s->hit && !s->ext.psk_deferred && !tls1_set_server_sigalgs(s)) {
         /* SSLfatal() already called */
         goto err;
     }
@@ -3096,8 +3111,12 @@ WORK_STATE tls_post_process_client_hello(SSL_CONNECTION *s, WORK_STATE wst)
     }
     if (wst == WORK_MORE_B) {
         if (!s->hit || SSL_CONNECTION_IS_VERSION13(s)) {
-            /* Let cert callback update server certificates if required */
-            if (!s->hit && s->cert->cert_cb != NULL) {
+            /*
+             * Let cert callback update server certificates if required. A
+             * deferred PSK gets a HelloRetryRequest, which needs no
+             * certificate, so the callback runs for the retried ClientHello.
+             */
+            if (!s->hit && !s->ext.psk_deferred && s->cert->cert_cb != NULL) {
                 int rv = s->cert->cert_cb(ussl, s->cert->cert_cb_arg);
 
                 if (rv == 0) {
@@ -3135,7 +3154,19 @@ WORK_STATE tls_post_process_client_hello(SSL_CONNECTION *s, WORK_STATE wst)
 
                 OSSL_USDT_data(s, { "tls::ciphersuite", OSSL_USDT_WORD(SSL_CIPHER_get_protocol_id(s->s3.tmp.new_cipher)) });
             }
-            if (!s->hit) {
+            if (s->ext.psk_deferred) {
+                /*
+                 * final_key_share() has made the cookie HelloRetryRequest
+                 * the next message. It carries no certificate and no
+                 * signature, so a PSK-only server need not hold a
+                 * certificate for it, and the PSK may still resume. The
+                 * ClientHello that carries the valid cookie decides both.
+                 */
+                if (!ossl_assert(s->hello_retry_request == SSL_HRR_PENDING)) {
+                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+                    goto err;
+                }
+            } else if (!s->hit) {
                 if (s->ext.psk_unknown_identity && !ssl_has_any_cert(s)) {
                     /*
                      * No certificate to fall back on: use decrypt_error to
@@ -3312,6 +3343,7 @@ CON_FUNC_RETURN tls_construct_server_hello(SSL_CONNECTION *s, WPACKET *pkt)
         SSL_SESSION_free(s->session);
         s->session = NULL;
         s->hit = 0;
+        s->ext.psk_deferred = 0;
 
         /*
          * Re-initialise the Transcript Hash. We're going to prepopulate it with
