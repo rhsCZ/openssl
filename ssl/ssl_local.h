@@ -723,8 +723,11 @@ typedef struct {
     PACKET extensions;
     size_t pre_proc_exts_len;
     RAW_EXTENSION *pre_proc_exts;
-    /* Set when SSL_set_SSL_CTX() switches to another SSL_CTX */
-    int ctx_switched;
+    /*
+     * Set when SSL_set_SSL_CTX() or SSL_copy_session_id() replaces the
+     * connection's CERT, and with it the custom extensions
+     */
+    int cert_replaced;
 } CLIENTHELLO_MSG;
 
 /*
@@ -1950,6 +1953,13 @@ struct ssl_connection_st {
 
         /* Have we received a cookie from the client? */
         bool cookieok;
+
+        /*
+         * Server-only. The ClientHello offers a PSK that is not looked up
+         * until the cookie is valid, see tls_parse_ctos_psk(). Until then
+         * no certificate or signature algorithm is selected either.
+         */
+        bool psk_deferred;
 
         /* indicate that we sent the extension, so we'll accept it */
         bool compress_certificate_sent;
